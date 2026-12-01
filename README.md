@@ -1,6 +1,6 @@
 # email_go
 
-一个轻量的命令行 IMAP 邮件阅读器：列表 + 分页阅读 + Typora/Markdown 导出，单 Go 模块，不依赖浏览器和数据库。
+一个轻量的 IMAP 邮件阅读器，两种界面共用同一套代码：命令行版与 WebView2 图形版。单 Go 模块，GUI 不需要 CGO，也不用打包浏览器内核。
 
 ## 快速开始
 
@@ -8,10 +8,13 @@
 copy login.example.json login.json
 # 编辑 login.json，填邮箱、IMAP 服务器、授权码（或用 password_env 指向环境变量）
 go build -o email_go.exe .
-.\email_go.exe
+.\email_go.exe          # 命令行界面
+.\email_go.exe -gui     # 图形界面
 ```
 
 `login.json` 与 `email_go.exe` 放在同一目录即可；也支持用 `EMAIL_GO_CONFIG` 指定配置文件路径。
+
+GUI 依赖系统的 Microsoft Edge WebView2 Runtime，Win10/11 装了 Edge 就已经具备；成品 exe 约 8 MB。
 
 ## 交互命令
 
@@ -58,6 +61,29 @@ QQ 邮箱 / 网易邮箱需要先在网页端开启 IMAP 并使用「授权码�
 - **输入被吞**：主菜单和会话各自 `bufio.NewReader(os.Stdin)`，预读的字符会丢。改为全局复用单个 reader。
 - **缓存失效不可靠**：用 goroutine `Sleep` 删 key，重复写入会互相抵消。改为带时间戳的 TTL，并支持按前缀失效。
 - **预加载抢锁**：后台预取正文与前台操作争同一把锁，点开邮件要等。已移除该机制，正文按需拉取。
+
+## 图形界面（`-gui`）
+
+窗口与界面全部由内嵌的 HTML/CSS/JS 渲染在 WebView2 里，Go 只负责 IMAP 和数据处理。
+
+- 左侧邮件列表，右侧阅读区；点一下即读，自动标记已读
+- 正文按邮件原始 HTML 渲染（保留排版、表格、按钮样式），内嵌 `cid:` 图片转成 data URI 直接显示，不联网、不加载追踪像素
+- 正文跑在 `sandbox` iframe 里，邮件里的脚本、表单、内联事件全部剥掉，碰不到外层界面
+- 附件以标签形式列出，点一下保存到 `download_dir`
+- 顶栏「授权码」按钮可随时更新当前账户的授权码
+
+## 授权码更新与失效提示
+
+授权码（QQ/163 等邮箱的应用专用密码）会过期、被重置，或者干脆填错。程序在两处处理：
+
+1. **自动检测**：服务器返回 `AUTHENTICATIONFAILED` / `Invalid credentials` / `LOGIN failed` 时，GUI 会直接弹出「更新授权码」窗口，填好新码点保存即写入 `login.json` 并立刻重连，不需要重启程序。
+2. **手动更新**：顶栏「授权码」按钮，任何时侯都能改。
+
+写入规则：
+
+- 先备份旧文件为 `login.json.bak`，再写临时文件、原子替换，避免写到一半把凭据写坏
+- 如果该账户原本用 `password_env`，更新时会清空这个字段，否则环境变量会继续覆盖新值
+- CLI 模式检测到凭据被拒时会打印更新指引
 
 ## 测试
 

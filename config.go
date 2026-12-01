@@ -107,6 +107,9 @@ func locateConfig() (string, error) {
 	return "", fmt.Errorf("未找到 login.json（已尝试: %s）", strings.Join(candidates, ", "))
 }
 
+// ConfigPath 记录本次加载的配置文件绝对路径，运行时回写（如更新授权码）要用。
+var ConfigPath string
+
 func loadConfig() (*Config, error) {
 	path, err := locateConfig()
 	if err != nil {
@@ -122,11 +125,37 @@ func loadConfig() (*Config, error) {
 		return nil, fmt.Errorf("%s 不是合法 JSON: %w", path, err)
 	}
 	ConfigDir = filepath.Dir(path)
+	ConfigPath = path
 	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// saveConfig 原子地回写 login.json：先备份旧文件，再写临时文件并改名，
+// 避免写到一半断电把用户仅有的凭据文件写坏。
+func saveConfig(cfg *Config) error {
+	path := ConfigPath
+	if path == "" {
+		return errors.New("配置路径未知，无法保存")
+	}
+	if data, err := os.ReadFile(path); err == nil {
+		_ = os.WriteFile(path+".bak", data, 0o600)
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化配置失败: %w", err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return fmt.Errorf("写入临时文件失败: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("替换配置文件失败: %w", err)
+	}
+	return nil
 }
 
 func (c *Config) applyDefaults() {

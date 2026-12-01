@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"html"
 	"io"
@@ -22,6 +23,7 @@ func init() {
 	message.CharsetReader = func(label string, input io.Reader) (io.Reader, error) {
 		return charset.NewReaderLabel(label, input)
 	}
+	buildDangerRegexps()
 }
 
 const (
@@ -39,7 +41,11 @@ type Attachment struct {
 }
 
 type MailBody struct {
-	Text        string
+	Text string
+	// HTML 是净化后的原始 HTML 正文（GUI 用它保留邮件原始排版）。
+	// 没有 HTML 版本时为空字符串，由调用方回退到 Text。
+	HTML        string
+	Inline      map[string]string // Content-ID -> data URI，供 HTML 内联图片使用
 	Attachments []Attachment
 	Truncated   bool
 }
@@ -90,6 +96,9 @@ func ParseMail(r io.Reader, maxBodyKB int) (*MailBody, error) {
 		maxBody = maxBodyKB * 1024
 	}
 	attTotal := 0
+	inlineTotal := 0
+	const maxInlineOne = 512 << 10
+	const maxInlineTotal = 4 << 20
 
 	for {
 		p, perr := mr.NextPart()
@@ -105,6 +114,24 @@ func ParseMail(r io.Reader, maxBodyKB int) (*MailBody, error) {
 		case *mail.InlineHeader:
 			ct := h.Get("Content-Type")
 			mediaType, _, _ := mime.ParseMediaType(ct)
+
+			// 内嵌图片（正文里用 cid: 引用的那张图）转成 data URI，
+			// 这样 GUI 不联网也能把邮件原图显示出来，同时避免外链追踪像素。
+			if strings.HasPrefix(mediaType, "image/") {
+				cid := strings.Trim(h.Get("Content-ID"), "<> \t\"")
+				if cid != "" && inlineTotal < maxInlineTotal {
+					blob, _ := io.ReadAll(io.LimitReader(p.Body, maxInlineOne))
+					inlineTotal += len(blob)
+					if len(blob) > 0 {
+						if body.Inline == nil {
+							body.Inline = make(map[string]string)
+						}
+						body.Inline[cid] = "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(blob)
+					}
+				}
+				continue
+			}
+
 			if !strings.HasPrefix(mediaType, "text/") {
 				continue
 			}
@@ -139,7 +166,54 @@ func ParseMail(r io.Reader, maxBodyKB int) (*MailBody, error) {
 	if strings.TrimSpace(body.Text) == "" {
 		body.Text = "[无正文内容]"
 	}
+	if htmlText != "" {
+		body.HTML = sanitizeMailHTML(htmlText, body.Inline)
+	}
 	return body, nil
+}
+
+// 危险标签整块剥掉（含内容），避免邮件里的脚本/表单影响外层界面。
+// Go 的正则不支持反向引用，所以按标签逐个编译。
+var (
+	reDangerBlock []*regexp.Regexp
+	reVoidTag     = regexp.MustCompile(`(?is)<(meta|link|base|input|button|source)\b[^>/]*/?>`)
+	reEventAttr   = regexp.MustCompile(`(?is)\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)`)
+	reJsURL       = regexp.MustCompile(`(?is)javascript:`)
+	reCidRef      = regexp.MustCompile(`(?i)cid:([^"'\s)>]+)`)
+)
+
+func buildDangerRegexps() {
+	for _, tag := range []string{"script", "iframe", "object", "embed", "form", "textarea", "noscript", "svg"} {
+		reDangerBlock = append(reDangerBlock,
+			regexp.MustCompile(`(?is)<`+tag+`\b[^>]*>.*?</`+tag+`\s*>`),
+			regexp.MustCompile(`(?is)<`+tag+`\b[^>]*/?>`),
+		)
+	}
+}
+
+// sanitizeMailHTML 去掉会破坏外层页面的部分，并把 cid: 图片换成内嵌 data URI。
+// 注意：样式一定要保留，HTML 邮件失去 CSS 就退化成一堆乱序文字。
+func sanitizeMailHTML(raw string, inline map[string]string) string {
+	out := raw
+	for _, re := range reDangerBlock {
+		out = re.ReplaceAllString(out, "")
+	}
+	out = reVoidTag.ReplaceAllString(out, "")
+	out = reEventAttr.ReplaceAllString(out, "")
+	out = reJsURL.ReplaceAllString(out, "#")
+	if len(inline) > 0 {
+		out = reCidRef.ReplaceAllStringFunc(out, func(m string) string {
+			cid := m[len("cid:"):]
+			if uri, ok := inline[cid]; ok {
+				return uri
+			}
+			if uri, ok := inline[strings.Trim(cid, "<>")]; ok {
+				return uri
+			}
+			return m
+		})
+	}
+	return out
 }
 
 func pickBody(plain, htmlPart string) string {

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>email_go</title>
+<style>/*__CSS__*/</style>
+</head>
+<body>
+<div id="topbar">
+  <div class="brand">email<span>_go</span></div>
+  <select id="account" title="选择账户"></select>
+  <button id="refresh" title="刷新列表">刷新</button>
+  <input id="search" type="search" placeholder="搜索当前列表（主题/发件人）">
+  <button id="pwdBtn" title="更新当前账户的授权码">授权码</button>
+  <div id="status">就绪</div>
+</div>
+
+<div id="main">
+  <section id="listPane">
+    <div id="listHead"><span id="listMeta">收件箱</span></div>
+    <ul id="list"></ul>
+    <div id="listFoot">
+      <button id="more" class="ghost">加载更多</button>
+    </div>
+  </section>
+
+  <section id="readerPane">
+    <div id="readerHead">
+      <div id="subject" class="placeholder">选择一封邮件开始阅读</div>
+      <div id="meta"></div>
+      <div id="actions">
+        <button id="btnRead" class="ghost" disabled>标记已读</button>
+        <button id="btnDelete" class="danger" disabled>删除</button>
+      </div>
+    </div>
+    <div id="attachments"></div>
+    <div id="bodyWrap">
+      <div id="empty">左侧列表点开一封邮件，正文会显示在这里</div>
+      <iframe id="body" sandbox="allow-same-origin" style="display:none"></iframe>
+    </div>
+  </section>
+</div>
+
+<div id="modal" class="hidden">
+  <div class="card">
+    <h3 id="modalTitle">更新授权码</h3>
+    <p id="modalDesc"></p>
+    <input id="pwdInput" type="password" autocomplete="off" spellcheck="false"
+           placeholder="邮箱授权码 / 应用专用密码">
+    <div class="modalBtns">
+      <button id="pwdSave">保存并重试</button>
+      <button id="pwdCancel" class="ghost">取消</button>
+    </div>
+    <p class="hint">保存后写入 login.json，旧文件自动备份为 login.json.bak；若原来用 password_env，会一并清空该字段。</p>
+  </div>
+</div>
+
+<script>/*__JS__*/</script>
+</body>
+</html>
