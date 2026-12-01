@@ -52,6 +52,9 @@ type guiApp struct {
 	w       webview2.WebView
 	mu      sync.Mutex
 	clients map[string]*MailClient
+
+	fullscreen bool
+	savedRect  [4]int32
 }
 
 func wantsGUI(args []string) bool {
@@ -217,6 +220,8 @@ func (a *guiApp) dispatch(req apiReq) {
 		v, err = a.doSave(req.Args)
 	case "updatePwd":
 		v, err = a.doUpdatePwd(req.Args)
+	case "fullscreen":
+		v, err = a.doFullscreen()
 	default:
 		err = fmt.Errorf("未知方法: %s", req.Method)
 	}
@@ -480,6 +485,67 @@ func (a *guiApp) doSave(raw json.RawMessage) (interface{}, error) {
 	}
 	return map[string]string{"path": target}, nil
 }
+
+// doFullscreen 进入"专注"模式：窗口置顶铺满屏幕。
+// 外部浮窗（监控面板、聊天小窗）经常压在正文上，置顶全屏是唯一可靠的办法。
+func (a *guiApp) doFullscreen() (interface{}, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	hwnd := uintptr(a.w.Window())
+	if hwnd == 0 {
+		return nil, fmt.Errorf("窗口句柄不可用")
+	}
+	sw, sh := screenSize()
+
+	if !a.fullscreen {
+		a.savedRect = getWindowRect(hwnd)
+		// 窗口若处于最大化状态，SetWindowPos 不会生效，必须先还原
+		showWindow(hwnd, swRestore)
+		time.Sleep(80 * time.Millisecond)
+		setWindowPos(hwnd, hwndTopmost, 0, 0, int32(sw), int32(sh))
+		a.fullscreen = true
+	} else {
+		r := a.savedRect
+		setWindowPos(hwnd, hwndNotTopmost, r[0], r[1], r[2]-r[0], r[3]-r[1])
+		a.fullscreen = false
+	}
+	return map[string]bool{"fullscreen": a.fullscreen}, nil
+}
+
+func getWindowRect(hwnd uintptr) [4]int32 {
+	var r struct {
+		Left   int32
+		Top    int32
+		Right  int32
+		Bottom int32
+	}
+	u := syscall.NewLazyDLL("user32.dll")
+	p := u.NewProc("GetWindowRect")
+	_, _, _ = p.Call(hwnd, uintptr(unsafe.Pointer(&r)))
+	return [4]int32{r.Left, r.Top, r.Right, r.Bottom}
+}
+
+func setWindowPos(hwnd, insertAfter uintptr, x, y, w, h int32) {
+	u := syscall.NewLazyDLL("user32.dll")
+	p := u.NewProc("SetWindowPos")
+	_, _, _ = p.Call(hwnd, insertAfter,
+		uintptr(uint32(x)), uintptr(uint32(y)), uintptr(uint32(w)), uintptr(uint32(h)),
+		uintptr(0x0040)) // SWP_SHOWWINDOW
+}
+
+func showWindow(hwnd uintptr, cmd int32) {
+	u := syscall.NewLazyDLL("user32.dll")
+	p := u.NewProc("ShowWindow")
+	_, _, _ = p.Call(hwnd, uintptr(uint32(cmd)))
+}
+
+const swRestore = 9
+
+var (
+	hwndTopmost    = ^uintptr(0) // -1
+	hwndNotTopmost = ^uintptr(1) // -2
+)
 
 func (a *guiApp) closeAll() {
 	a.mu.Lock()

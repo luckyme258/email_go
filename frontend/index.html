@@ -12,6 +12,7 @@
   <button id="refresh" title="刷新列表">刷新</button>
   <input id="search" type="search" placeholder="搜索当前列表（主题/发件人）">
   <button id="pwdBtn" title="更新当前账户的授权码">授权码</button>
+  <button id="focusBtn" title="沉浸阅读：全屏置顶，F11 或 Esc 切换">专注</button>
   <div id="status">就绪</div>
 </div>
 
@@ -23,15 +24,18 @@
       <button id="more" class="ghost">加载更多</button>
     </div>
   </section>
+  <div id="splitter" title="拖动调整列表宽度"></div>
 
   <section id="readerPane">
     <div id="readerHead">
-      <div id="subject" class="placeholder">选择一封邮件开始阅读</div>
-      <div id="meta"></div>
-      <div id="actions">
-        <button id="btnRead" class="ghost" disabled>标记已读</button>
-        <button id="btnDelete" class="danger" disabled>删除</button>
+      <div class="headRow">
+        <div id="subject" class="placeholder">选择一封邮件开始阅读</div>
+        <div id="actions">
+          <button id="btnRead" class="ghost" disabled>标记已读</button>
+          <button id="btnDelete" class="danger" disabled>删除</button>
+        </div>
       </div>
+      <div id="meta"></div>
     </div>
     <div id="attachments"></div>
     <div id="bodyWrap">
