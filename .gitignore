@@ -1,0 +1,20 @@
+# 本地配置与凭据：绝对不要提交
+login.json
+*.local.json
+
+# 构建产物
+*.exe
+*.test
+/send-email
+/email_go
+
+# 阅读产物
+/downloads/
+/attachments/
+
+# 编辑器与系统
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store

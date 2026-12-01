@@ -1,968 +1,346 @@
 package main
 
 import (
-	"bufio"
-	"encoding/json"
 	"fmt"
-	"io"
-	"mime"
-	"mime/quotedprintable"
 	"os"
-	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
-	"syscall"
-	"time"
-
-	md "github.com/JohannesKaufmann/html-to-markdown"
-	"github.com/emersion/go-imap"
-	"github.com/emersion/go-imap/client"
-	"github.com/emersion/go-message/mail"
+	"sync/atomic"
 )
 
-// ========== 配置结构 ==========
-
-type Config struct {
-	Accounts map[string]LoginInfo `json:"accounts"`
-	General  GeneralConfig        `json:"general"`
-}
-
-type LoginInfo struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
-	Server   string `json:"server"`
-	Port     int    `json:"port"`
-}
-
-type ReadingConfig struct {
-	Mode          string `json:"mode"`            // "inline" 或 "typora"
-	TyporaPath    string `json:"typora_path"`     // Typora可执行文件路径
-	Format        string `json:"format"`          // "markdown"
-	ReuseExisting bool   `json:"reuse_existing"`  // 复用现有文件
-	CacheTTLHours int    `json:"cache_ttl_hours"` // 缓存有效期（小时），0表示永不过期
-}
-
-type GeneralConfig struct {
-	DefaultLimit    int           `json:"default_limit"`
-	CacheTimeout    int           `json:"cache_timeout"`
-	AutoMarkRead    bool          `json:"auto_mark_read"`
-	ConfirmDelete   bool          `json:"confirm_delete"`
-	MaxBodySize     int           `json:"max_body_size"`
-	ConnectionRetry int           `json:"connection_retry"`
-	PreloadCount    int           `json:"preload_count"`
-	EnablePreload   bool          `json:"enable_preload"`
-	Reading         ReadingConfig `json:"reading"`
-}
-
-// ========== 缓存管理器 ==========
-
-type Cache struct {
-	data map[string]interface{}
-	mu   sync.RWMutex
-	ttl  time.Duration
-}
-
-func NewCache(ttlSeconds int) *Cache {
-	return &Cache{
-		data: make(map[string]interface{}),
-		ttl:  time.Duration(ttlSeconds) * time.Second,
-	}
-}
-
-func (c *Cache) Get(key string) (interface{}, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	val, ok := c.data[key]
-	return val, ok
-}
-
-func (c *Cache) Set(key string, val interface{}) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.data[key] = val
-
-	go func() {
-		time.Sleep(c.ttl)
-		c.mu.Lock()
-		delete(c.data, key)
-		c.mu.Unlock()
-	}()
-}
-
-func (c *Cache) Delete(key string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.data, key)
-}
-
-func (c *Cache) Clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.data = make(map[string]interface{})
-}
-
-// ========== 邮件客户端 ==========
-
-type MailClient struct {
-	conn    *client.Client
-	account LoginInfo
-	config  GeneralConfig
-	cache   *Cache
-	mu      sync.Mutex
-}
-
-type MailSummary struct {
-	UID     uint32
-	Subject string
-	From    string
-	Date    time.Time
-	Seen    bool
-	Size    uint32
-}
-
-func NewMailClient(account LoginInfo, config GeneralConfig) *MailClient {
-	return &MailClient{
-		account: account,
-		config:  config,
-		cache:   NewCache(config.CacheTimeout),
-	}
-}
-
-func (c *MailClient) Connect() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	addr := fmt.Sprintf("%s:%d", c.account.Server, c.account.Port)
-
-	var lastErr error
-	for i := 0; i <= c.config.ConnectionRetry; i++ {
-		if i > 0 {
-			fmt.Printf("\r重试连接 (%d/%d)...", i, c.config.ConnectionRetry)
-			time.Sleep(time.Duration(i) * time.Second)
-		}
-
-		var err error
-		if c.account.Port == 993 {
-			c.conn, err = client.DialTLS(addr, nil)
-		} else {
-			c.conn, err = client.Dial(addr)
-			if err == nil && c.account.Port == 143 {
-				err = c.conn.StartTLS(nil)
-			}
-		}
-
-		if err == nil {
-			err = c.conn.Login(c.account.Email, c.account.Password)
-			if err == nil {
-				return nil
-			}
-		}
-		lastErr = err
-	}
-	return fmt.Errorf("连接失败: %v", lastErr)
-}
-
-func (c *MailClient) Disconnect() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn != nil {
-		c.conn.Logout()
-	}
-}
-
-func (c *MailClient) GetMessages(limit int) ([]MailSummary, error) {
-	cacheKey := fmt.Sprintf("msgs_%d", limit)
-
-	if cached, ok := c.cache.Get(cacheKey); ok {
-		return cached.([]MailSummary), nil
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.conn == nil {
-		return nil, fmt.Errorf("未连接")
-	}
-
-	mbox, err := c.conn.Select("INBOX", false)
-	if err != nil {
-		return nil, fmt.Errorf("选择收件箱失败: %v", err)
-	}
-
-	if mbox.Messages == 0 {
-		return []MailSummary{}, nil
-	}
-
-	start := uint32(1)
-	if mbox.Messages > uint32(limit) {
-		start = mbox.Messages - uint32(limit) + 1
-	}
-
-	seqSet := new(imap.SeqSet)
-	seqSet.AddRange(start, mbox.Messages)
-
-	items := []imap.FetchItem{
-		imap.FetchEnvelope,
-		imap.FetchFlags,
-		imap.FetchInternalDate,
-		imap.FetchUid,
-		imap.FetchRFC822Size,
-	}
-
-	messages := make([]MailSummary, 0)
-	ch := make(chan *imap.Message)
-	done := make(chan error, 1)
-
-	go func() {
-		done <- c.conn.Fetch(seqSet, items, ch)
-	}()
-
-	for msg := range ch {
-		summary := MailSummary{
-			UID:  msg.Uid,
-			Seen: false,
-			Size: msg.Size,
-		}
-
-		if msg.Envelope != nil {
-			summary.Subject = decodeMIME(msg.Envelope.Subject)
-			if len(msg.Envelope.From) > 0 {
-				summary.From = decodeMIME(msg.Envelope.From[0].Address())
-			}
-			summary.Date = msg.Envelope.Date
-		}
-
-		for _, flag := range msg.Flags {
-			if flag == imap.SeenFlag {
-				summary.Seen = true
-				break
-			}
-		}
-
-		messages = append(messages, summary)
-	}
-
-	if err := <-done; err != nil {
-		return nil, err
-	}
-
-	sort.Slice(messages, func(i, j int) bool {
-		return messages[i].Date.After(messages[j].Date)
-	})
-
-	c.cache.Set(cacheKey, messages)
-
-	if c.config.EnablePreload && c.config.PreloadCount > 0 && len(messages) > 0 {
-		go c.preloadBodies(messages)
-	}
-
-	return messages, nil
-}
-
-func (c *MailClient) preloadBodies(messages []MailSummary) {
-	preloadCount := c.config.PreloadCount
-	if preloadCount > len(messages) {
-		preloadCount = len(messages)
-	}
-
-	for i := 0; i < preloadCount; i++ {
-		c.GetBody(messages[i].UID)
-		time.Sleep(200 * time.Millisecond)
-	}
-}
-
-func (c *MailClient) GetBody(uid uint32) (string, error) {
-	cacheKey := fmt.Sprintf("body_%d", uid)
-
-	if cached, ok := c.cache.Get(cacheKey); ok {
-		return cached.(string), nil
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.conn == nil {
-		return "", fmt.Errorf("未连接")
-	}
-
-	seqSet := new(imap.SeqSet)
-	seqSet.AddNum(uid)
-
-	section := &imap.BodySectionName{}
-	items := []imap.FetchItem{section.FetchItem()}
-
-	ch := make(chan *imap.Message)
-	done := make(chan error, 1)
-
-	go func() {
-		done <- c.conn.UidFetch(seqSet, items, ch)
-	}()
-
-	var body string
-	maxBytes := c.config.MaxBodySize * 1024
-
-	for msg := range ch {
-		r := msg.GetBody(section)
-		if r == nil {
-			continue
-		}
-
-		limitedReader := io.LimitReader(r, int64(maxBytes))
-		mr, err := mail.CreateReader(limitedReader)
-		if err != nil {
-			data, _ := io.ReadAll(limitedReader)
-			body = string(data)
-			break
-		}
-
-		body = extractTextFromMail(mr)
-		mr.Close()
-		break
-	}
-
-	if err := <-done; err != nil {
-		return "", err
-	}
-
-	if body == "" {
-		body = "[无正文内容]"
-	}
-
-	c.cache.Set(cacheKey, body)
-
-	return body, nil
-}
-
-func (c *MailClient) MarkAsRead(uid uint32) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.conn == nil {
-		return fmt.Errorf("未连接")
-	}
-
-	seqSet := new(imap.SeqSet)
-	seqSet.AddNum(uid)
-
-	item := imap.FormatFlagsOp(imap.AddFlags, true)
-	flags := []interface{}{imap.SeenFlag}
-
-	err := c.conn.UidStore(seqSet, item, flags, nil)
-	if err == nil {
-		c.cache.Delete(fmt.Sprintf("msgs_%d", c.config.DefaultLimit))
-	}
-	return err
-}
-
-func (c *MailClient) DeleteMessage(uid uint32) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.conn == nil {
-		return fmt.Errorf("未连接")
-	}
-
-	seqSet := new(imap.SeqSet)
-	seqSet.AddNum(uid)
-
-	item := imap.FormatFlagsOp(imap.AddFlags, true)
-	flags := []interface{}{imap.DeletedFlag}
-
-	err := c.conn.UidStore(seqSet, item, flags, nil)
-	if err != nil {
-		return err
-	}
-
-	err = c.conn.Expunge(nil)
-	if err == nil {
-		c.cache.Clear()
-	}
-	return err
-}
-
-// ========== 辅助函数 ==========
-
-func decodeMIME(s string) string {
-	if s == "" {
-		return ""
-	}
-	dec := new(mime.WordDecoder)
-	decoded, err := dec.Decode(s)
-	if err != nil {
-		return s
-	}
-	return decoded
-}
-
-func extractTextFromMail(mr *mail.Reader) string {
-	var body string
-
-	for {
-		p, err := mr.NextPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			continue
-		}
-
-		switch h := p.Header.(type) {
-		case *mail.InlineHeader:
-			contentType := h.Get("Content-Type")
-			encoding := h.Get("Content-Transfer-Encoding")
-
-			var b []byte
-			if strings.Contains(encoding, "quoted-printable") {
-				qp := quotedprintable.NewReader(p.Body)
-				b, _ = io.ReadAll(qp)
-			} else {
-				b, _ = io.ReadAll(p.Body)
-			}
-
-			if strings.Contains(contentType, "text/plain") {
-				return string(b)
-			}
-			if strings.Contains(contentType, "text/html") && body == "" {
-				body = convertHTMLToMarkdown(string(b))
-			}
-		}
-	}
-
-	return body
-}
-
-func convertHTMLToMarkdown(html string) string {
-	converter := md.NewConverter("", true, nil)
-	markdown, err := converter.ConvertString(html)
-	if err != nil {
-		return stripHTML(html)
-	}
-	return markdown
-}
-
-func stripHTML(html string) string {
-	result := strings.ReplaceAll(html, "<br>", "\n")
-	result = strings.ReplaceAll(result, "<br/>", "\n")
-	result = strings.ReplaceAll(result, "<br />", "\n")
-	result = strings.ReplaceAll(result, "</p>", "\n")
-
-	inTag := false
-	var output strings.Builder
-	for _, c := range result {
-		if c == '<' {
-			inTag = true
-			continue
-		}
-		if c == '>' {
-			inTag = false
-			continue
-		}
-		if !inTag {
-			output.WriteRune(c)
-		}
-	}
-
-	return output.String()
-}
-
-func truncate(s string, maxLen int) string {
-	runes := []rune(s)
-	if len(runes) <= maxLen {
-		return s
-	}
-	return string(runes[:maxLen-3]) + "..."
-}
-
-// ========== Typora 集成 ==========
-
-func sanitizeFilename(name string) string {
-	// 替换Windows文件名中的非法字符
-	replacements := map[string]string{
-		"/":  "_",
-		"\\": "_",
-		":":  "_",
-		"*":  "_",
-		"?":  "_",
-		"\"": "_",
-		"<":  "_",
-		">":  "_",
-		"|":  "_",
-	}
-	for old, new := range replacements {
-		name = strings.ReplaceAll(name, old, new)
-	}
-	// 限制长度
-	if len(name) > 50 {
-		name = name[:50]
-	}
-	return strings.TrimSpace(name)
-}
-
-func generateFilePath(msg MailSummary, config ReadingConfig) string {
-	// 创建downloads目录
-	downloadsDir := "downloads"
-	os.MkdirAll(downloadsDir, 0755)
-
-	// 生成文件名：日期_发件人_主题_UID.md
-	dateStr := msg.Date.Format("2006-01-02")
-	from := sanitizeFilename(msg.From)
-	subject := sanitizeFilename(msg.Subject)
-	if subject == "" {
-		subject = "无主题"
-	}
-
-	filename := fmt.Sprintf("%s_%s_%s_%d.md", dateStr, from, subject, msg.UID)
-	return filepath.Join(downloadsDir, filename)
-}
-
-func saveToMarkdown(filePath string, msg MailSummary, body string) error {
-	// 构建Markdown内容
-	var content strings.Builder
-
-	content.WriteString(fmt.Sprintf("# %s\n\n", msg.Subject))
-	content.WriteString(fmt.Sprintf("**发件人:** %s\n\n", msg.From))
-	content.WriteString(fmt.Sprintf("**日期:** %s\n\n", msg.Date.Format("2006-01-02 15:04:05")))
-	content.WriteString(fmt.Sprintf("**UID:** %d\n\n", msg.UID))
-	content.WriteString("---\n\n")
-	content.WriteString(body)
-
-	return os.WriteFile(filePath, []byte(content.String()), 0644)
-}
-
-func openWithTypora(filePath string, typoraPath string) error {
-	cmd := exec.Command(typoraPath, filePath)
-	return cmd.Start() // 不等待
-}
-
-func openMailInTypora(msg MailSummary, body string, config ReadingConfig) error {
-	filePath := generateFilePath(msg, config)
-
-	// 检查文件是否存在
-	if config.ReuseExisting {
-		if info, err := os.Stat(filePath); err == nil {
-			// 文件存在，检查是否需要更新
-			if config.CacheTTLHours > 0 {
-				age := time.Since(info.ModTime())
-				if age > time.Duration(config.CacheTTLHours)*time.Hour {
-					// 过期，重新保存
-					if err := saveToMarkdown(filePath, msg, body); err != nil {
-						return err
-					}
-					fmt.Printf("📝 已更新邮件内容（超过%d小时）\n", config.CacheTTLHours)
-				}
-			}
-			// 直接打开现有文件
-			return openWithTypora(filePath, config.TyporaPath)
-		}
-	}
-
-	// 文件不存在，保存后打开
-	if err := saveToMarkdown(filePath, msg, body); err != nil {
-		return err
-	}
-	fmt.Printf("📁 已保存: %s\n", filePath)
-
-	return openWithTypora(filePath, config.TyporaPath)
-}
-
-// ========== UI 交互 ==========
-
-type UI struct {
-	reader *bufio.Reader
-}
-
-func NewUI() *UI {
-	return &UI{
-		reader: bufio.NewReader(os.Stdin),
-	}
-}
-
-func (ui *UI) PrintHeader(title string) {
-	fmt.Println("\n" + strings.Repeat("=", 80))
-	fmt.Printf("  %s\n", title)
-	fmt.Println(strings.Repeat("=", 80))
-}
-
-func (ui *UI) PrintMailList(messages []MailSummary, page, pageSize int) {
-	if len(messages) == 0 {
-		fmt.Println("\n📭 收件箱为空")
-		return
-	}
-
-	total := len(messages)
-	start := page * pageSize
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
-
-	if start >= total {
-		fmt.Println("没有更多邮件了")
-		return
-	}
-
-	pageMessages := messages[start:end]
-
-	fmt.Printf("\n第 %d/%d 页 | 共 %d 封邮件\n", page+1, (total+pageSize-1)/pageSize, total)
-	fmt.Println(strings.Repeat("-", 90))
-	fmt.Printf("%-4s %-28s %-38s %-16s %-6s\n", "No.", "发件人", "主题", "日期", "大小")
-	fmt.Println(strings.Repeat("-", 90))
-
-	for i, msg := range pageMessages {
-		globalIdx := start + i + 1
-
-		from := truncate(msg.From, 26)
-		subject := truncate(msg.Subject, 36)
-		if subject == "" {
-			subject = "(无主题)"
-		}
-
-		marker := " "
-		if !msg.Seen {
-			marker = "📩"
-		}
-
-		sizeStr := fmt.Sprintf("%dKB", msg.Size/1024)
-		if msg.Size < 1024 {
-			sizeStr = fmt.Sprintf("%dB", msg.Size)
-		}
-
-		fmt.Printf("%s%-4d %-28s %-38s %-16s %-6s\n",
-			marker, globalIdx, from, subject, msg.Date.Format("01-02 15:04"), sizeStr)
-	}
-	fmt.Println(strings.Repeat("-", 90))
-	fmt.Println("命令: [序号]阅读 | d[序号]删除 | n下一页 | p上一页 | r刷新 | q退出")
-}
-
-func (ui *UI) PrintMailDetail(msg MailSummary, body string) {
-	ui.PrintHeader("📧 邮件详情")
-	fmt.Printf("发件人: %s\n", msg.From)
-	fmt.Printf("主题: %s\n", msg.Subject)
-	fmt.Printf("日期: %s\n", msg.Date.Format("2006-01-02 15:04:05"))
-	fmt.Printf("大小: %dKB\n", msg.Size/1024)
-	fmt.Printf("状态: ")
-	if msg.Seen {
-		fmt.Println("已读 ✓")
-	} else {
-		fmt.Println("未读 ○")
-	}
-	fmt.Println(strings.Repeat("-", 80))
-
-	bodyPreview := body
-	if len(body) > 800 {
-		bodyPreview = body[:800] + "\n... (内容过长，已截断)"
-	}
-	fmt.Printf("\n%s\n", bodyPreview)
-	fmt.Println(strings.Repeat("=", 80))
-}
-
-func (ui *UI) PrintError(err error) {
-	fmt.Printf("\n❌ 错误: %v\n", err)
-}
-
-func (ui *UI) PrintSuccess(msg string) {
-	fmt.Printf("\n✓ %s\n", msg)
-}
-
-func (ui *UI) Confirm(prompt string) bool {
-	fmt.Printf("%s (y/N): ", prompt)
-	input, _ := ui.reader.ReadString('\n')
-	input = strings.ToLower(strings.TrimSpace(input))
-	return input == "y" || input == "yes"
-}
-
-func (ui *UI) ReadLine(prompt string) string {
-	fmt.Print(prompt)
-	input, _ := ui.reader.ReadString('\n')
-	return strings.TrimSpace(input)
-}
-
-// ========== 主程序 ==========
-
-func loadConfig(filename string) (*Config, error) {
-	data, err := os.ReadFile(filename)
-	if err != nil {
-		return nil, err
-	}
-
-	var config Config
-	if err := json.Unmarshal(data, &config); err != nil {
-		return nil, err
-	}
-
-	// 设置默认值
-	if config.General.DefaultLimit == 0 {
-		config.General.DefaultLimit = 20
-	}
-	if config.General.CacheTimeout == 0 {
-		config.General.CacheTimeout = 60
-	}
-	if config.General.MaxBodySize == 0 {
-		config.General.MaxBodySize = 100
-	}
-	if config.General.ConnectionRetry == 0 {
-		config.General.ConnectionRetry = 2
-	}
-	if config.General.PreloadCount == 0 {
-		config.General.PreloadCount = 3
-	}
-	if config.General.Reading.Mode == "" {
-		config.General.Reading.Mode = "inline"
-	}
-	if config.General.Reading.Format == "" {
-		config.General.Reading.Format = "markdown"
-	}
-	if config.General.Reading.CacheTTLHours == 0 {
-		config.General.Reading.CacheTTLHours = 24
-	}
-
-	return &config, nil
-}
-
-func showAccountMenu(accounts map[string]LoginInfo, sortedNames []string) {
-	fmt.Println("\n" + strings.Repeat("=", 50))
-	fmt.Println("         📧 邮件查看系统")
-	fmt.Println(strings.Repeat("=", 50))
-
-	for i, name := range sortedNames {
-		email := accounts[name].Email
-		icon := "📧"
-		if strings.Contains(email, "@qq.com") {
-			icon = "🐧"
-		} else if strings.Contains(email, "@163.com") {
-			icon = "📮"
-		}
-		fmt.Printf("  %d. %s %s (%s)\n", i+1, icon, name, email)
-	}
-	fmt.Println("  0. 退出")
-	fmt.Println(strings.Repeat("-", 50))
-}
-
-func runMailSession(accountName string, account LoginInfo, config GeneralConfig) {
-	ui := NewUI()
-	ui.PrintHeader(fmt.Sprintf("正在连接 %s", accountName))
-
-	client := NewMailClient(account, config)
-
-	if err := client.Connect(); err != nil {
-		ui.PrintError(err)
-		return
-	}
-	defer client.Disconnect()
-
-	ui.PrintSuccess("连接成功")
-
-	fmt.Println("\n📋 加载邮件列表中...")
-	messages, err := client.GetMessages(config.DefaultLimit)
-	if err != nil {
-		ui.PrintError(err)
-		return
-	}
-
-	if len(messages) == 0 {
-		fmt.Println("\n📭 收件箱为空")
-		return
-	}
-
-	fmt.Printf("✓ 加载完成，共 %d 封邮件\n", len(messages))
-	if config.EnablePreload {
-		fmt.Printf("📥 正在后台预加载前 %d 封邮件正文...\n", config.PreloadCount)
-	}
-
-	currentPage := 0
-	pageSize := 10
-
-	for {
-		ui.PrintMailList(messages, currentPage, pageSize)
-
-		input := ui.ReadLine("\n请输入命令: ")
-		if input == "" {
-			continue
-		}
-
-		switch {
-		case input == "q":
-			fmt.Println("再见！👋")
-			return
-
-		case input == "r":
-			fmt.Println("🔄 刷新中...")
-			messages, err = client.GetMessages(config.DefaultLimit)
-			if err != nil {
-				ui.PrintError(err)
-			} else {
-				currentPage = 0
-				ui.PrintSuccess("刷新成功")
-			}
-
-		case input == "n":
-			if (currentPage+1)*pageSize < len(messages) {
-				currentPage++
-			} else {
-				fmt.Println("已经是最后一页")
-			}
-
-		case input == "p":
-			if currentPage > 0 {
-				currentPage--
-			} else {
-				fmt.Println("已经是第一页")
-			}
-
-		case strings.HasPrefix(input, "d"):
-			numStr := strings.TrimSpace(strings.TrimPrefix(input, "d"))
-			idx, err := strconv.Atoi(numStr)
-			if err != nil || idx < 1 || idx > len(messages) {
-				fmt.Println("无效的序号")
-				continue
-			}
-
-			msg := messages[idx-1]
-			if config.ConfirmDelete {
-				if !ui.Confirm(fmt.Sprintf("删除邮件 \"%s\"", truncate(msg.Subject, 40))) {
-					continue
-				}
-			}
-
-			if err := client.DeleteMessage(msg.UID); err != nil {
-				ui.PrintError(err)
-			} else {
-				ui.PrintSuccess("删除成功")
-				messages, _ = client.GetMessages(config.DefaultLimit)
-				if currentPage > 0 && currentPage*pageSize >= len(messages) {
-					currentPage--
-				}
-			}
-
-		default:
-			idx, err := strconv.Atoi(input)
-			if err != nil || idx < 1 || idx > len(messages) {
-				fmt.Println("无效的命令")
-				continue
-			}
-
-			msg := messages[idx-1]
-
-			// 获取正文
-			body, err := client.GetBody(msg.UID)
-			if err != nil {
-				ui.PrintError(err)
-				continue
-			}
-
-			// 根据配置选择阅读方式
-			if config.Reading.Mode == "typora" {
-				// 检查Typora路径
-				if _, err := os.Stat(config.Reading.TyporaPath); err != nil {
-					fmt.Printf("⚠️ Typora路径不存在: %s\n", config.Reading.TyporaPath)
-					fmt.Println("降级到终端显示模式...")
-					ui.PrintMailDetail(msg, body)
-				} else {
-					if err := openMailInTypora(msg, body, config.Reading); err != nil {
-						ui.PrintError(err)
-						fmt.Println("降级到终端显示模式...")
-						ui.PrintMailDetail(msg, body)
-					} else {
-						fmt.Printf("✓ 已在Typora中打开邮件\n")
-						fmt.Printf("💡 提示: 邮件已保存到 downloads/ 目录，可随时查看\n")
-					}
-				}
-			} else {
-				// 终端内显示
-				ui.PrintMailDetail(msg, body)
-			}
-
-			if config.AutoMarkRead && !msg.Seen {
-				client.MarkAsRead(msg.UID)
-				messages[idx-1].Seen = true
-			}
-
-			// 只有终端显示模式才等待回车
-			if config.Reading.Mode != "typora" {
-				ui.ReadLine("\n按回车键继续...")
-			}
-		}
-	}
-}
+// activeClient 让 Ctrl+C 也能先把 IMAP 连接收干净，而不是直接撕掉。
+var activeClient atomic.Pointer[MailClient]
 
 func main() {
-	config, err := loadConfig("login.json")
+	cfg, err := loadConfig()
 	if err != nil {
-		fmt.Printf("读取配置失败: %v\n", err)
-		fmt.Println("\n请创建 login.json 文件:")
-		fmt.Println(`{
-  "accounts": {
-    "网易邮箱": {
-      "email": "your@163.com",
-      "password": "授权码",
-      "server": "imap.163.com",
-      "port": 993
-    }
-  },
-  "general": {
-    "default_limit": 20,
-    "cache_timeout": 60,
-    "auto_mark_read": true,
-    "confirm_delete": true,
-    "max_body_size": 100,
-    "connection_retry": 2,
-    "preload_count": 3,
-    "enable_preload": true,
-    "reading": {
-      "mode": "typora",
-      "typora_path": "D:\\Typora\\typora.exe",
-      "format": "markdown",
-      "reuse_existing": true,
-      "cache_ttl_hours": 24
-    }
-  }
-}`)
+		fmt.Printf("❌ %v\n\n", err)
+		fmt.Println("请复制 login.example.json 为 login.json 并填好账户信息：")
+		fmt.Println("  copy login.example.json login.json")
+		fmt.Printf("\n当前工作目录: %s\n", mustCwd())
 		return
 	}
-
-	if len(config.Accounts) == 0 {
-		fmt.Println("配置文件中没有邮箱账户")
-		return
-	}
-
-	sortedNames := make([]string, 0, len(config.Accounts))
-	for name := range config.Accounts {
-		sortedNames = append(sortedNames, name)
-	}
-	sort.Strings(sortedNames)
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigChan
-		fmt.Println("\n\n正在退出...")
-		os.Exit(0)
-	}()
 
 	ui := NewUI()
+	installSignalHandler()
 
+	names := make([]string, 0, len(cfg.Accounts))
+	for n := range cfg.Accounts {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+
+	plainWarned := false
 	for {
-		showAccountMenu(config.Accounts, sortedNames)
-		input := ui.ReadLine("请选择邮箱: ")
-
-		if input == "0" {
-			fmt.Println("再见！👋")
-			break
+		ui.Header("📧 轻量邮件阅读器")
+		for i, name := range names {
+			acc := cfg.Accounts[name]
+			tag := ""
+			if acc.HasPlaintextPassword() && !plainWarned {
+				tag = "  ⚠️明文密码"
+			}
+			fmt.Printf("  %d. %-12s %s%s\n", i+1, name, acc.Email, tag)
 		}
+		fmt.Println("  0. 退出")
 
-		idx, err := strconv.Atoi(input)
-		if err != nil || idx < 1 || idx > len(sortedNames) {
+		in := ui.ReadLine("\n选择账户: ")
+		if in == "0" || in == "q" {
+			fmt.Println("再见 👋")
+			return
+		}
+		idx, perr := strconv.Atoi(in)
+		if perr != nil || idx < 1 || idx > len(names) {
 			fmt.Println("无效的选择")
 			continue
 		}
 
-		selectedName := sortedNames[idx-1]
-		selectedAccount := config.Accounts[selectedName]
-
-		runMailSession(selectedName, selectedAccount, config.General)
+		acc := cfg.Accounts[names[idx-1]]
+		if acc.HasPlaintextPassword() && !plainWarned {
+			plainWarned = true
+			fmt.Println("\n⚠️ 该账户密码以明文写在 login.json 里。")
+			fmt.Println("   建议改用 password_env 指向环境变量，并把 login.json 加入 .gitignore。")
+		}
+		runSession(ui, names[idx-1], acc, cfg.General)
 	}
+}
+
+func installSignalHandler() {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt)
+	go func() {
+		<-sig
+		fmt.Println("\n正在断开连接...")
+		if c := activeClient.Load(); c != nil {
+			c.Disconnect()
+		}
+		os.Exit(0)
+	}()
+}
+
+func mustCwd() string {
+	d, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	return d
+}
+
+func runSession(ui *UI, name string, acc LoginInfo, g GeneralConfig) {
+	ui.Header(fmt.Sprintf("连接 %s — %s", name, acc.Email))
+	fmt.Println("正在连接（超时会直接报错，不会静默等待）...")
+
+	cli := NewMailClient(acc, g)
+	activeClient.Store(cli)
+	defer func() {
+		cli.Disconnect()
+		activeClient.Store(nil)
+	}()
+
+	if err := cli.Connect(); err != nil {
+		ui.Error(err)
+		ui.ReadLine("\n按回车返回账户列表...")
+		return
+	}
+	ui.Success("连接成功")
+
+	fmt.Println("\n正在拉取邮件列表...")
+	all, err := cli.List(g.DefaultLimit)
+	if err != nil {
+		ui.Error(err)
+		ui.ReadLine("\n按回车返回账户列表...")
+		return
+	}
+	if len(all) == 0 {
+		fmt.Println("\n📭 收件箱是空的")
+		ui.ReadLine("\n按回车返回账户列表...")
+		return
+	}
+	fmt.Printf("✓ 已加载 %d 封\n", len(all))
+
+	page := 0
+	pageSize := g.PageSize
+	filter := ""
+	view := all
+
+	applyFilter := func() {
+		if filter == "" {
+			view = all
+		} else {
+			view = SearchLocal(all, filter)
+		}
+		if page > 0 && page*pageSize >= len(view) {
+			page = 0
+		}
+	}
+
+	reload := func(n int) bool {
+		if n <= 0 {
+			n = g.DefaultLimit
+		}
+		cli.Refresh()
+		list, lerr := cli.List(n)
+		if lerr != nil {
+			ui.Error(lerr)
+			return false
+		}
+		all = list
+		applyFilter()
+		return true
+	}
+
+	markSeen := func(uid uint32) {
+		for i := range all {
+			if all[i].UID == uid {
+				all[i].Seen = true
+			}
+		}
+		for i := range view {
+			if view[i].UID == uid {
+				view[i].Seen = true
+			}
+		}
+	}
+
+	for {
+		ui.MailTable(view, page, pageSize)
+		if filter != "" {
+			fmt.Printf("🔎 当前搜索: %q，命中 %d 封（输入 c 清除）\n", filter, len(view))
+		}
+		fmt.Println("命令: [序号]阅读 | d[序号]删除 | w[序号]存附件 | n下一页 | p上一页 | m加载更多 | r刷新 | /关键词 搜索 | c清除 | q退出")
+
+		cmd := ui.ReadLine("\n> ")
+		if cmd == "" {
+			continue
+		}
+
+		switch {
+		case cmd == "q":
+			fmt.Println("再见 👋")
+			return
+
+		case cmd == "n":
+			if (page+1)*pageSize < len(view) {
+				page++
+			} else {
+				fmt.Println("已经是最后一页，输入 m 加载更多")
+			}
+
+		case cmd == "p":
+			if page > 0 {
+				page--
+			} else {
+				fmt.Println("已经是第一页")
+			}
+
+		case cmd == "r":
+			fmt.Print("刷新中...")
+			if reload(len(all)) {
+				fmt.Println(" ✓")
+			}
+
+		case cmd == "m":
+			if filter != "" {
+				fmt.Println("搜索状态下不能加载更多，先按 c 清除搜索")
+				continue
+			}
+			fmt.Print("加载更多...")
+			add, merr := cli.More(g.DefaultLimit)
+			if merr != nil {
+				fmt.Println()
+				ui.Error(merr)
+				continue
+			}
+			if len(add) == 0 {
+				fmt.Println(" 已经到底了")
+				continue
+			}
+			all = append(all, add...)
+			applyFilter()
+			fmt.Printf(" ✓ 新增 %d 封\n", len(add))
+
+		case cmd == "c":
+			filter = ""
+			page = 0
+			applyFilter()
+			fmt.Println("已清除搜索")
+
+		case strings.HasPrefix(cmd, "/"):
+			filter = strings.TrimSpace(strings.TrimPrefix(cmd, "/"))
+			page = 0
+			applyFilter()
+			fmt.Printf("搜索 %q：命中 %d 封\n", filter, len(view))
+
+		case strings.HasPrefix(cmd, "d"):
+			msg, ok := pickMail(view, strings.TrimPrefix(cmd, "d"))
+			if !ok {
+				fmt.Println("用法: d<序号>")
+				continue
+			}
+			if g.ConfirmDeleteEnabled() &&
+				!ui.Confirm(fmt.Sprintf("删除「%s」", clip(subjectOrPlaceholder(msg.Subject), 40))) {
+				fmt.Println("已取消")
+				continue
+			}
+			expunged, derr := cli.Delete(msg.UID)
+			if derr != nil {
+				ui.Error(derr)
+				continue
+			}
+			if expunged {
+				ui.Success("已彻底删除")
+			} else {
+				ui.Success("已标记删除（服务器不支持 UID EXPUNGE，未彻底移除）")
+			}
+			reload(len(all))
+
+		case strings.HasPrefix(cmd, "w"):
+			msg, ok := pickMail(view, strings.TrimPrefix(cmd, "w"))
+			if !ok {
+				fmt.Println("用法: w<序号>")
+				continue
+			}
+			body, berr := cli.Body(msg.UID)
+			if berr != nil {
+				ui.Error(berr)
+				continue
+			}
+			if len(body.Attachments) == 0 {
+				fmt.Println("这封邮件没有附件")
+				continue
+			}
+			saved, serr := SaveAttachments(msg, body, g.ResolveDownloadDir())
+			if serr != nil {
+				ui.Error(serr)
+				continue
+			}
+			ui.Success(fmt.Sprintf("已保存 %d 个附件", saved))
+
+		default:
+			msg, ok := pickMail(view, cmd)
+			if !ok {
+				fmt.Println("无效命令")
+				continue
+			}
+
+			fmt.Print("拉取正文...")
+			body, berr := cli.Body(msg.UID)
+			if berr != nil {
+				fmt.Println()
+				ui.Error(berr)
+				continue
+			}
+			fmt.Println(" ✓")
+
+			if g.Reading.Mode == "typora" {
+				if _, serr := os.Stat(g.Reading.TyporaPath); serr != nil {
+					fmt.Printf("⚠️ Typora 路径不存在（%s），改用终端显示\n", g.Reading.TyporaPath)
+					ui.MailDetail(msg, body)
+				} else if oerr := openMailInTypora(msg, body, g.Reading); oerr != nil {
+					ui.Error(oerr)
+					fmt.Println("改用终端显示")
+					ui.MailDetail(msg, body)
+				} else {
+					ui.Header("📧 " + subjectOrPlaceholder(msg.Subject))
+					fmt.Printf("发件人: %s\n已用 Typora 打开，文件在 downloads/ 目录\n", msg.From)
+					printAttachmentHint(body)
+				}
+			} else {
+				ui.MailDetail(msg, body)
+			}
+
+			if g.AutoMarkReadEnabled() && !msg.Seen {
+				if merr := cli.MarkRead(msg.UID); merr != nil {
+					ui.Error(merr)
+				} else {
+					markSeen(msg.UID)
+				}
+			}
+		}
+	}
+}
+
+// pickMail 把列表上显示的全局序号换算成消息；序号越界或非数字都返回 false。
+func pickMail(view []MailSummary, numStr string) (MailSummary, bool) {
+	idx, err := strconv.Atoi(strings.TrimSpace(numStr))
+	if err != nil || idx < 1 || idx > len(view) {
+		return MailSummary{}, false
+	}
+	return view[idx-1], true
+}
+
+func printAttachmentHint(body *MailBody) {
+	if len(body.Attachments) == 0 {
+		return
+	}
+	fmt.Printf("\n📎 附件 %d 个：\n", len(body.Attachments))
+	for i, a := range body.Attachments {
+		size := "超过上限未载入"
+		if a.Size >= 0 {
+			size = fmtSize(uint32(a.Size))
+		}
+		fmt.Printf("   %d) %s (%s)\n", i+1, a.Name, size)
+	}
+	fmt.Println("   用 w<邮件序号> 保存附件")
 }
