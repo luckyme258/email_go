@@ -2,6 +2,7 @@
 login.json
 login.json.bak
 *.local.json
+gui-debug.log
 
 # 构建产物
 *.exe

@@ -202,7 +202,7 @@ func (a *guiApp) onMessage(payload string) string {
 func (a *guiApp) dispatch(req apiReq) {
 	var v interface{}
 	var err error
-
+	start := time.Now()
 	switch req.Method {
 	case "accounts":
 		v = a.accounts()
@@ -222,10 +222,33 @@ func (a *guiApp) dispatch(req apiReq) {
 		v, err = a.doUpdatePwd(req.Args)
 	case "fullscreen":
 		v, err = a.doFullscreen()
+	case "folders":
+		v, err = a.doFolders(req.Args)
 	default:
 		err = fmt.Errorf("未知方法: %s", req.Method)
 	}
 	a.reply(req.ID, v, wrapAuth(err))
+
+	// 只记失败和明显变慢的操作，避免日志把磁盘写满
+	if dur := time.Since(start); err != nil || dur > 3*time.Second {
+		debugLog("%s 耗时=%s err=%v", req.Method, dur.Round(time.Millisecond), err)
+	}
+}
+
+// debugLog 写一份运行日志，便于排查"点了没反应"这类只在窗口里才出现的问题。
+// 日志只记方法名和错误，不记邮件内容与凭据。
+func debugLog(format string, args ...interface{}) {
+	dir := ConfigDir
+	if dir == "" {
+		dir, _ = os.UserCacheDir()
+	}
+	f, ferr := os.OpenFile(filepath.Join(dir, "gui-debug.log"),
+		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if ferr != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s "+format+"\n", append([]interface{}{time.Now().Format("15:04:05.000")}, args...)...)
 }
 
 type codedError struct {
@@ -352,17 +375,9 @@ func (a *guiApp) accounts() []accountView {
 	return out
 }
 
-type accountArgs struct {
+type actArgs struct {
 	Account string `json:"account"`
-}
-
-type uidArgs struct {
-	Account string `json:"account"`
-	UID     uint32 `json:"uid"`
-}
-
-type saveArgs struct {
-	Account string `json:"account"`
+	Mailbox string `json:"mailbox"`
 	UID     uint32 `json:"uid"`
 	Index   int    `json:"index"`
 }
@@ -383,12 +398,28 @@ func (a *guiApp) client(name string) (*MailClient, error) {
 	return c, nil
 }
 
-func (a *guiApp) doList(raw json.RawMessage, more bool) (interface{}, error) {
-	var args accountArgs
+func (a *guiApp) doFolders(raw json.RawMessage) (interface{}, error) {
+	var args actArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return nil, fmt.Errorf("参数错误: %w", err)
 	}
 	c, err := a.client(args.Account)
+	if err != nil {
+		return nil, err
+	}
+	return c.Folders()
+}
+
+func (a *guiApp) doList(raw json.RawMessage, more bool) (interface{}, error) {
+	var args actArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return nil, fmt.Errorf("参数错误: %w", err)
+	}
+	c, err := a.client(args.Account)
+	if err == nil {
+		// 切换文件夹是幂等的：与当前一致时不会清缓存
+		c.SetMailbox(args.Mailbox)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -399,11 +430,15 @@ func (a *guiApp) doList(raw json.RawMessage, more bool) (interface{}, error) {
 }
 
 func (a *guiApp) doBody(raw json.RawMessage) (interface{}, error) {
-	var args uidArgs
+	var args actArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return nil, fmt.Errorf("参数错误: %w", err)
 	}
 	c, err := a.client(args.Account)
+	if err == nil {
+		// 切换文件夹是幂等的：与当前一致时不会清缓存
+		c.SetMailbox(args.Mailbox)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -419,11 +454,15 @@ func (a *guiApp) doBody(raw json.RawMessage) (interface{}, error) {
 }
 
 func (a *guiApp) doMark(raw json.RawMessage) error {
-	var args uidArgs
+	var args actArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return err
 	}
 	c, err := a.client(args.Account)
+	if err == nil {
+		// 切换文件夹是幂等的：与当前一致时不会清缓存
+		c.SetMailbox(args.Mailbox)
+	}
 	if err != nil {
 		return err
 	}
@@ -431,11 +470,15 @@ func (a *guiApp) doMark(raw json.RawMessage) error {
 }
 
 func (a *guiApp) doDelete(raw json.RawMessage) error {
-	var args uidArgs
+	var args actArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return err
 	}
 	c, err := a.client(args.Account)
+	if err == nil {
+		// 切换文件夹是幂等的：与当前一致时不会清缓存
+		c.SetMailbox(args.Mailbox)
+	}
 	if err != nil {
 		return err
 	}
@@ -446,11 +489,15 @@ func (a *guiApp) doDelete(raw json.RawMessage) error {
 }
 
 func (a *guiApp) doSave(raw json.RawMessage) (interface{}, error) {
-	var args saveArgs
+	var args actArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return nil, fmt.Errorf("参数错误: %w", err)
 	}
 	c, err := a.client(args.Account)
+	if err == nil {
+		// 切换文件夹是幂等的：与当前一致时不会清缓存
+		c.SetMailbox(args.Mailbox)
+	}
 	if err != nil {
 		return nil, err
 	}

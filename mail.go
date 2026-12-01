@@ -54,6 +54,7 @@ type MailClient struct {
 	mu         sync.Mutex
 	conn       net.Conn
 	cli        *client.Client
+	mailbox    string   // 当前打开的文件夹，默认 INBOX
 	uids       []uint32 // 收件箱全量 UID，升序
 	uidsLoaded bool
 	loaded     int // 已面向用户加载的封数（从最新往前）
@@ -62,7 +63,82 @@ type MailClient struct {
 }
 
 func NewMailClient(account LoginInfo, cfg GeneralConfig) *MailClient {
-	return &MailClient{account: account, config: cfg, cache: NewCache(cfg.CacheTimeout)}
+	return &MailClient{
+		account: account,
+		config:  cfg,
+		cache:   NewCache(cfg.CacheTimeout),
+		mailbox: inboxName,
+	}
+}
+
+// SetMailbox 切换文件夹。不同文件夹的 UID 会重号，所以索引与缓存必须一起清，
+// 否则点开"垃圾箱第 12 号"可能拿到收件箱第 12 号的正文。
+func (c *MailClient) SetMailbox(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = inboxName
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mailbox == name {
+		return
+	}
+	c.mailbox = name
+	c.resetViewLocked()
+}
+
+func (c *MailClient) Mailbox() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mailbox == "" {
+		return inboxName
+	}
+	return c.mailbox
+}
+
+func (c *MailClient) resetViewLocked() {
+	c.selected = false
+	c.uidsLoaded = false
+	c.uids = nil
+	c.loaded = 0
+	c.cache.Clear()
+}
+
+// Folders 列出账户下所有可选文件夹，用于 GUI 的切换菜单。
+func (c *MailClient) Folders() ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var out []string
+	err := c.doLocked(func() error {
+		out = nil
+		ch := make(chan *imap.MailboxInfo, 64)
+		done := make(chan error, 1)
+		go func() { done <- c.cli.List("", "*", ch) }()
+
+		// 服务器若迟迟不关 channel，range 会永久阻塞，这里必须有兜底超时。
+		limit := time.NewTimer(20 * time.Second)
+		defer limit.Stop()
+		for {
+			select {
+			case info, ok := <-ch:
+				if !ok {
+					return <-done
+				}
+				if info != nil && info.Name != "" {
+					out = append(out, info.Name)
+				}
+			case <-limit.C:
+				return fmt.Errorf("列举文件夹超时（20 秒）")
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func (c *MailClient) opTimeout() time.Duration {
@@ -232,8 +308,8 @@ func (c *MailClient) selectLocked() error {
 	if c.selected {
 		return nil
 	}
-	if _, err := c.cli.Select(inboxName, false); err != nil {
-		return fmt.Errorf("打开收件箱失败: %w", err)
+	if _, err := c.cli.Select(c.mailbox, false); err != nil {
+		return fmt.Errorf("打开文件夹 %s 失败: %w", c.mailbox, err)
 	}
 	c.selected = true
 	return nil
