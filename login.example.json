@@ -1,0 +1,35 @@
+{
+  "accounts": {
+    "QQ邮箱": {
+      "email": "you@qq.com",
+      "password_env": "EMAIL_GO_QQ_PASS",
+      "server": "imap.qq.com",
+      "port": 993
+    },
+    "网易邮箱": {
+      "email": "you@163.com",
+      "password_env": "EMAIL_GO_163_PASS",
+      "server": "imap.163.com",
+      "port": 993
+    }
+  },
+  "general": {
+    "default_limit": 20,
+    "page_size": 10,
+    "cache_timeout": 120,
+    "auto_mark_read": true,
+    "confirm_delete": true,
+    "max_body_size": 512,
+    "connection_retry": 2,
+    "dial_timeout_sec": 10,
+    "op_timeout_sec": 60,
+    "download_dir": "",
+    "reading": {
+      "mode": "inline",
+      "typora_path": "",
+      "format": "markdown",
+      "reuse_existing": true,
+      "cache_ttl_hours": 24
+    }
+  }
+}
