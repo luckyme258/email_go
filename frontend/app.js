@@ -43,10 +43,33 @@
 
   var state = {
     account: null,
+    mailbox: 'INBOX',
     mails: [],
     selectedUID: 0,
     keyword: ''
   };
+
+  function folderLabel(name) {
+    if (name === 'INBOX') return '收件箱';
+    if (/^(Sent|Sent Messages|已发送)/i.test(name)) return '已发送';
+    if (/^(Drafts|草稿)/i.test(name)) return '草稿箱';
+    if (/^(Trash|Deleted|已删除|垃圾箱)/i.test(name)) return '垃圾箱';
+    return name;
+  }
+
+  function resetReader() {
+    state.mails = [];
+    state.selectedUID = 0;
+    state.keyword = '';
+    document.getElementById('search').value = '';
+    document.getElementById('attachments').innerHTML = '';
+    document.getElementById('body').style.display = 'none';
+    document.getElementById('empty').style.display = 'flex';
+    document.getElementById('subject').className = 'placeholder';
+    document.getElementById('subject').textContent = '选择一封邮件开始阅读';
+    document.getElementById('meta').textContent = '';
+    updateActions();
+  }
 
   function pad(n) { return n < 10 ? '0' + n : '' + n; }
 
@@ -120,7 +143,7 @@
 
     listEl.innerHTML = '';
     document.getElementById('listMeta').textContent =
-      '收件箱 ' + state.mails.length + ' 封' + (kw ? '（匹配 ' + items.length + '）' : '');
+      (state.mails.length && state.mails.length) + ' 封' + (kw ? '｜匹配 ' + items.length : '');
 
     items.forEach(function (m) {
       var li = document.createElement('li');
@@ -160,14 +183,14 @@
     attEl.innerHTML = '';
 
     setStatus('正在读取正文…');
-    api('body', { account: state.account, uid: m.uid }).then(function (b) {
+    api('body', { account: state.account, mailbox: state.mailbox, uid: m.uid }).then(function (b) {
       showBody(b);
       setStatus('已加载');
       // GUI 里看过就算已读，和 CLI 的自动标记行为保持一致
       if (!m.seen) {
         m.seen = true;
         renderList();
-        api('mark', { account: state.account, uid: m.uid }).catch(function () {});
+        api('mark', { account: state.account, mailbox: state.mailbox, uid: m.uid }).catch(function () {});
       }
     }).catch(function (e) {
       handleErr(e, function () { openMail(m); });
@@ -205,7 +228,7 @@
       chip.querySelector('.size').textContent = a.size > 0 ? fmtBytes(a.size) : '(未下载)';
       chip.addEventListener('click', function () {
         setStatus('正在保存 ' + (a.name || '') + ' …');
-        api('save', { account: state.account, uid: state.selectedUID, index: a.index }).then(function (r) {
+        api('save', { account: state.account, mailbox: state.mailbox, uid: state.selectedUID, index: a.index }).then(function (r) {
           setStatus('已保存到 ' + r.path);
         }).catch(function (e) { handleErr(e, null); });
       });
@@ -232,30 +255,59 @@
 
   function loadList(more) {
     setStatus(more ? '加载更多…' : '正在连接服务器…');
-    return api(more ? 'more' : 'list', { account: state.account }).then(function (mails) {
+    return api(more ? 'more' : 'list', { account: state.account, mailbox: state.mailbox }).then(function (mails) {
       var got = mails || [];
       state.mails = more ? state.mails.concat(got) : got;
       document.getElementById('listFoot').className = state.mails.length ? 'show' : '';
       renderList();
       setStatus('共 ' + state.mails.length + ' 封');
     }).catch(function (e) {
+      var info = parseErr(e);
+      // 有些服务商（比如网易）限制第三方客户端访问非收件箱文件夹，
+      // 切过去会直接 SELECT 失败，这里自动退回收件箱而不是留一个空列表。
+      if (state.mailbox !== 'INBOX' && !more) {
+        state.mailbox = 'INBOX';
+        var sel = document.getElementById('folder');
+        if (sel.querySelector('option[value="INBOX"]')) sel.value = 'INBOX';
+        resetReader();
+        setStatus('无法打开该文件夹：' + info.message + '，已回到收件箱');
+        return loadList(false);
+      }
       handleErr(e, function () { loadList(more); });
+    });
+  }
+
+  function loadFolders() {
+    return api('folders', { account: state.account }).then(function (names) {
+      var sel = document.getElementById('folder');
+      var list = (names || []).slice();
+      if (list.indexOf('INBOX') < 0) list.unshift('INBOX');
+      sel.innerHTML = '';
+      list.forEach(function (n) {
+        var opt = document.createElement('option');
+        opt.value = n;
+        opt.textContent = folderLabel(n);
+        sel.appendChild(opt);
+      });
+      if (list.indexOf(state.mailbox) >= 0) sel.value = state.mailbox;
+      else { state.mailbox = 'INBOX'; sel.value = 'INBOX'; }
+    }).catch(function () {
+      // 服务器不支持 LIST 或者权限不足时，至少保住收件箱可用
+      document.getElementById('folder').innerHTML = '<option value="INBOX">收件箱</option>';
+      state.mailbox = 'INBOX';
     });
   }
 
   document.getElementById('account').addEventListener('change', function (e) {
     state.account = e.target.value;
-    state.mails = [];
-    state.selectedUID = 0;
-    state.keyword = '';
-    document.getElementById('search').value = '';
-    document.getElementById('attachments').innerHTML = '';
-    document.getElementById('body').style.display = 'none';
-    document.getElementById('empty').style.display = 'flex';
-    document.getElementById('subject').className = 'placeholder';
-    document.getElementById('subject').textContent = '选择一封邮件开始阅读';
-    document.getElementById('meta').textContent = '';
-    updateActions();
+    state.mailbox = 'INBOX';
+    resetReader();
+    loadFolders().then(function () { return loadList(false); });
+  });
+
+  document.getElementById('folder').addEventListener('change', function (e) {
+    state.mailbox = e.target.value || 'INBOX';
+    resetReader();
     loadList(false);
   });
 
@@ -270,7 +322,7 @@
   document.getElementById('btnRead').addEventListener('click', function () {
     var uid = state.selectedUID;
     if (!uid) return;
-    api('mark', { account: state.account, uid: uid }).then(function () {
+    api('mark', { account: state.account, mailbox: state.mailbox, uid: uid }).then(function () {
       var m = state.mails.filter(function (x) { return x.uid === uid; })[0];
       if (m) { m.seen = true; renderList(); }
       setStatus('已标记为已读');
@@ -282,7 +334,7 @@
     if (!uid) return;
     if (!confirm('确认删除这封邮件？')) return;
     setStatus('正在删除…');
-    api('delete', { account: state.account, uid: uid }).then(function () {
+    api('delete', { account: state.account, mailbox: state.mailbox, uid: uid }).then(function () {
       state.mails = state.mails.filter(function (x) { return x.uid !== uid; });
       state.selectedUID = 0;
       renderList();
@@ -380,6 +432,10 @@
     if (e.key === 'Enter') document.getElementById('pwdSave').click();
   });
 
-  loadAccounts().then(function () { return loadList(false); }).catch(function (e) { handleErr(e, null); });
+  loadAccounts()
+    .then(function () { return loadFolders(); })
+    .then(function () { return loadList(false); })
+    .catch(function (e) { handleErr(e, null); });
 })();
+
 
