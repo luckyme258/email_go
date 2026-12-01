@@ -14,6 +14,12 @@ import (
 var activeClient atomic.Pointer[MailClient]
 
 func main() {
+	// GUI 模式：窗口和界面全在 WebView2 里跑，CLI 逻辑保持不变。
+	if wantsGUI(os.Args[1:]) {
+		runGUI()
+		return
+	}
+
 	cfg, err := loadConfig()
 	if err != nil {
 		fmt.Printf("❌ %v\n\n", err)
@@ -100,6 +106,13 @@ func runSession(ui *UI, name string, acc LoginInfo, g GeneralConfig) {
 
 	if err := cli.Connect(); err != nil {
 		ui.Error(err)
+		if isAuthError(err) {
+			fmt.Println("\n⚠️ 服务器拒绝了这个账户的授权码（可能已过期或被重置）。")
+			fmt.Println("   更新方式二选一：")
+			fmt.Printf("   1. 编辑 %s，把 accounts.%s.password 换成新授权码\n", ConfigPath, name)
+			fmt.Printf("   2. 设置环境变量并把 password_env 指向它（推荐）\n")
+			fmt.Println("   图形界面下也可以直接点「授权码」按钮在程序里更新。")
+		}
 		ui.ReadLine("\n按回车返回账户列表...")
 		return
 	}

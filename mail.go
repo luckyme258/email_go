@@ -17,12 +17,12 @@ import (
 const inboxName = "INBOX"
 
 type MailSummary struct {
-	UID     uint32
-	Subject string
-	From    string
-	Date    time.Time
-	Seen    bool
-	Size    uint32
+	UID     uint32    `json:"uid"`
+	Subject string    `json:"subject"`
+	From    string    `json:"from"`
+	Date    time.Time `json:"date"`
+	Seen    bool      `json:"seen"`
+	Size    uint32    `json:"size"`
 }
 
 // timeoutConn 让每一次底层读写都带上截止时间。

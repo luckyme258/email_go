@@ -1,9 +1,11 @@
 # 本地配置与凭据：绝对不要提交
 login.json
+login.json.bak
 *.local.json
 
 # 构建产物
 *.exe
+*.exe~
 *.test
 /send-email
 /email_go
