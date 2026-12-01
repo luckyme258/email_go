@@ -189,8 +189,9 @@
         text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
     }
     iframe.srcdoc = '<!doctype html><meta charset="utf-8">' +
-      '<style>html,body{margin:0;padding:20px;background:#fff;color:#222;font:14px/1.65 "Microsoft YaHei UI",sans-serif}' +
-      'img{max-width:100%;height:auto}table{max-width:100%}</style>' +
+      '<style>html,body{margin:0;padding:16px 22px;background:#fff;color:#222;font:14px/1.65 "Microsoft YaHei UI",sans-serif}' +
+      'img{max-width:100%;height:auto}table{max-width:100%}' +
+      'body::-webkit-scrollbar{width:10px}body::-webkit-scrollbar-thumb{background:#c9ced6;border-radius:6px}</style>' +
       content;
 
     var attEl = document.getElementById('attachments');
@@ -294,6 +295,54 @@
       document.getElementById('attachments').innerHTML = '';
       setStatus('已删除');
     }).catch(function (e) { handleErr(e, null); });
+  });
+
+  // 列表宽度可拖拽，记在本地存储里，下次打开保持
+  (function () {
+    var pane = document.getElementById('listPane');
+    var sp = document.getElementById('splitter');
+    var dragging = false;
+
+    try {
+      var saved = parseInt(localStorage.getItem('listWidth'), 10);
+      if (saved >= 220 && saved <= 620) pane.style.width = saved + 'px';
+    } catch (_) { /* 无 localStorage 就算了 */ }
+
+    sp.addEventListener('mousedown', function (e) {
+      dragging = true;
+      sp.classList.add('dragging');
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+      e.preventDefault();
+    });
+    window.addEventListener('mousemove', function (e) {
+      if (!dragging) return;
+      var w = Math.max(220, Math.min(620, e.clientX));
+      pane.style.width = w + 'px';
+    });
+    window.addEventListener('mouseup', function () {
+      if (!dragging) return;
+      dragging = false;
+      sp.classList.remove('dragging');
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      try { localStorage.setItem('listWidth', parseInt(pane.style.width, 10)); } catch (_) {}
+    });
+  })();
+
+  // 专注模式：置顶全屏，压住桌面上的监控浮窗之类的遮挡
+  var focusOn = false;
+  function toggleFocus() {
+    api('fullscreen').then(function (r) {
+      focusOn = !!(r && r.fullscreen);
+      document.getElementById('focusBtn').textContent = focusOn ? '退出专注' : '专注';
+      setStatus(focusOn ? '专注模式：F11 / Esc 退出' : '已退出专注模式');
+    }).catch(function (e) { handleErr(e, null); });
+  }
+  document.getElementById('focusBtn').addEventListener('click', toggleFocus);
+  window.addEventListener('keydown', function (e) {
+    if (e.key === 'F11') { e.preventDefault(); toggleFocus(); }
+    else if (e.key === 'Escape' && focusOn) { toggleFocus(); }
   });
 
   document.getElementById('pwdBtn').addEventListener('click', function () {

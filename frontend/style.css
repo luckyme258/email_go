@@ -38,9 +38,11 @@ button.danger:hover:not(:disabled){border-color:var(--danger); color:#fff}
 #main{flex:1; display:flex; min-height:0}
 
 #listPane{
-  width:340px; min-width:240px; flex:none; display:flex; flex-direction:column;
+  width:300px; min-width:220px; flex:none; display:flex; flex-direction:column;
   background:var(--panel); border-right:1px solid var(--line);
 }
+#splitter{width:5px; flex:none; cursor:col-resize; background:transparent}
+#splitter:hover, #splitter.dragging{background:var(--accent)}
 #listHead{padding:9px 12px; border-bottom:1px solid var(--line); color:var(--dim); font-size:12px}
 #list{list-style:none; margin:0; padding:0; overflow-y:auto; flex:1}
 #list li{
@@ -61,11 +63,13 @@ button.danger:hover:not(:disabled){border-color:var(--danger); color:#fff}
 #listFoot button{width:100%}
 
 #readerPane{flex:1; min-width:0; display:flex; flex-direction:column; background:var(--bg)}
-#readerHead{padding:14px 18px 10px; border-bottom:1px solid var(--line)}
-#subject{font-size:17px; font-weight:600; word-break:break-word}
+#readerHead{padding:10px 16px 8px; border-bottom:1px solid var(--line)}
+.headRow{display:flex; align-items:flex-start; gap:12px}
+#subject{flex:1; min-width:0; font-size:16px; font-weight:600; line-height:1.4; word-break:break-word}
 #subject.placeholder{color:var(--dim); font-weight:400; font-size:14px}
-#meta{color:var(--dim); font-size:12px; margin-top:6px; word-break:break-word}
-#actions{display:flex; gap:8px; margin-top:10px}
+#meta{color:var(--dim); font-size:12px; margin-top:4px; word-break:break-word}
+#actions{display:flex; gap:6px; flex:none}
+#actions button{padding:4px 10px; font-size:12px}
 #attachments{display:flex; flex-wrap:wrap; gap:8px; padding:10px 18px; border-bottom:1px solid transparent}
 #attachments:not(:empty){border-bottom-color:var(--line)}
 .chip{
