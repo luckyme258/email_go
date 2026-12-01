@@ -242,8 +242,12 @@ func debugLog(format string, args ...interface{}) {
 	if dir == "" {
 		dir, _ = os.UserCacheDir()
 	}
-	f, ferr := os.OpenFile(filepath.Join(dir, "gui-debug.log"),
-		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	path := filepath.Join(dir, "gui-debug.log")
+	// 只做诊断用，超过 1MB 就从头写，避免长期运行把磁盘占满
+	if st, err := os.Stat(path); err == nil && st.Size() > 1<<20 {
+		_ = os.Truncate(path, 0)
+	}
+	f, ferr := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if ferr != nil {
 		return
 	}
